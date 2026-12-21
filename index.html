@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover,user-scalable=no" />
+  <meta name="theme-color" content="#0b0f14" />
+  <title>Ses İzi</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+
+  <!-- İlk açılış rıza ekranı -->
+  <div id="consent" class="overlay">
+    <div class="modal">
+      <h2>Kullanım Öncesi Onay</h2>
+      <p>Bu uygulama mikrofonla ses kaydeder, ses profili çıkarır ve isteğe bağlı olarak bulut yapay zekâya ses gönderebilir.</p>
+      <ul>
+        <li>Yalnızca <b>açık rızası olan</b> kişilerin seslerini kaydedin.</li>
+        <li>Rızasız kişilerin sesleri yakalanırsa <b>derhâl silin</b>.</li>
+        <li>Test sonunda tüm profilleri ve kayıtları silin.</li>
+      </ul>
+      <label class="check">
+        <input type="checkbox" id="consentCheck" />
+        <span>Okudum, anladım ve kabul ediyorum.</span>
+      </label>
+      <button id="consentAccept" class="btn primary" disabled>Devam Et</button>
+    </div>
+  </div>
+
+  <!-- Ana uygulama -->
+  <div id="app" class="hidden">
+    <header class="topbar">
+      <h1>🎙️ Ses İzi</h1>
+      <div id="recIndicator" class="rec-indicator hidden" aria-live="polite">
+        <span class="dot"></span> MİKROFON AKTİF
+      </div>
+    </header>
+
+    <main>
+      <!-- 1. TANIT -->
+      <section id="tab-tanit" class="tab active">
+        <div class="card">
+          <h2>1 · Ses Tanıtma</h2>
+          <p class="hint">Hedef kişinin sesini öğret. Yeterli veri toplandığında profil otomatik kaydedilir.</p>
+
+          <button id="btnAutoLearn" class="btn primary big">
+            🎧 Otomatik Ses Tanıma
+            <small>Ortamı dinler, temiz dilimleri toplar</small>
+          </button>
+          <button id="btnManualLearn" class="btn secondary big">
+            ✋ Manuel Ses Tanıma
+            <small>Büyük butona basılı tutarak hedefi yakalar</small>
+          </button>
+
+          <div id="learnPanel" class="learn-panel hidden">
+            <div class="progress"><div id="learnBar" class="bar"></div></div>
+            <div class="row space">
+              <span id="learnPercent">0%</span>
+              <span id="learnInfo" class="muted">Hazır</span>
+            </div>
+            <div id="learnStatus" class="status-line">Dinleniyor…</div>
+            <div class="row">
+              <button id="learnReset" class="btn ghost">Sıfırla</button>
+              <button id="learnCancel" class="btn ghost danger">İptal</button>
+            </div>
+          </div>
+
+          <!-- Manuel mod ekranı -->
+          <div id="manualPanel" class="manual-panel hidden">
+            <div id="manualProgress" class="progress"><div class="bar"></div></div>
+            <div class="row space">
+              <span id="manualPercent">0%</span>
+              <span id="manualInfo" class="muted"></span>
+            </div>
+            <button id="manualHold" class="hold-btn" aria-label="Yakala">
+              <span class="hold-inner">YAKALA</span>
+            </button>
+            <p class="hint center">Hedef konuşurken basılı tut, sustuğunda bırak.</p>
+            <div class="row">
+              <button id="manualReset" class="btn ghost">Sıfırla</button>
+              <button id="manualCancel" class="btn ghost danger">İptal</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Kayıtlı Kişiler</h3>
+          <div id="profileList" class="list"></div>
+        </div>
+      </section>
+
+      <!-- 2. YAKALA -->
+      <section id="tab-yakala" class="tab">
+        <div class="card">
+          <h2>2 · Sessiz Uzak Ses Yakalama</h2>
+
+          <label class="label">Hedef Kişi</label>
+          <select id="captureTarget" class="select"></select>
+
+          <label class="label">Hassasiyet</label>
+          <div class="segmented" id="sensitivitySeg">
+            <button data-value="normal" class="active">Normal</button>
+            <button data-value="far">Uzak Mesafe</button>
+          </div>
+
+          <button id="btnCaptureStart" class="btn primary big">
+            ▶ Yakalamayı Başlat
+          </button>
+
+          <div id="capturePanel" class="capture-panel hidden">
+            <div id="caughtIndicator" class="caught-ind not-caught">
+              YAKALANMIYOR
+            </div>
+            <div class="meters">
+              <div class="meter-row"><span>Seviye</span><div class="meter"><div id="meterLevel" class="meter-bar"></div></div><span id="levelDb" class="muted">-∞ dB</span></div>
+              <div class="meter-row"><span>Eşleşme</span><div class="meter"><div id="meterMatch" class="meter-bar"></div></div><span id="matchScore" class="muted">0%</span></div>
+            </div>
+            <div class="row space">
+              <span class="muted">Oturum:</span>
+              <span id="sessionTimer">00:00</span>
+            </div>
+            <div class="row space">
+              <span class="muted">Kaydedilen:</span>
+              <span id="recCount">0</span>
+            </div>
+            <button id="btnCaptureStop" class="btn danger big">■ Durdur ve Dinle'ye Geç</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. DİNLE -->
+      <section id="tab-dinle" class="tab">
+        <div class="card">
+          <h2>3 · Dinleme & Yazıya Dökme</h2>
+
+          <div id="filterChips" class="chips"></div>
+
+          <div class="row wrap">
+            <label class="label inline">Dil</label>
+            <select id="langSelect" class="select small">
+              <option value="turkish" selected>🇹🇷 Türkçe [TR]</option>
+              <option value="english">🇬🇧 English [EN]</option>
+              <option value="german">🇩🇪 Deutsch [DE]</option>
+              <option value="french">🇫🇷 Français [FR]</option>
+              <option value="spanish">🇪🇸 Español [ES]</option>
+            </select>
+
+            <label class="label inline">Motor</label>
+            <select id="engineSelect" class="select small">
+              <option value="whisper-base" selected>Cihaz: whisper-base</option>
+              <option value="whisper-tiny">Cihaz: whisper-tiny (hafif)</option>
+              <option value="cloud">Bulut AI (API anahtarı gerekli)</option>
+            </select>
+          </div>
+
+          <div id="cloudPanel" class="hidden">
+            <label class="label">API Anahtarı (cihazda saklanır)</label>
+            <input id="apiKeyInput" type="password" class="input" placeholder="sk-…" autocomplete="off" />
+            <label class="label">Uç Nokta</label>
+            <input id="apiEndpointInput" type="url" class="input" value="https://api.openai.com/v1/audio/transcriptions" />
+            <label class="label">Model</label>
+            <input id="apiModelInput" type="text" class="input" value="whisper-1" />
+          </div>
+
+          <div class="row wrap">
+            <button id="btnUploadAudio" class="btn secondary">📁 Ses Yükle</button>
+            <button id="btnTranscribeAll" class="btn secondary">📝 Tümünü Yazıya Dök</button>
+            <input id="fileInput" type="file" accept="audio/*" class="hidden" />
+          </div>
+
+          <div id="transcribeStatus" class="status-line hidden"></div>
+        </div>
+
+        <div id="recordList" class="list big-list"></div>
+      </section>
+    </main>
+
+    <nav class="tabbar">
+      <button data-tab="tanit" class="active"><span>1</span>Tanıt</button>
+      <button data-tab="yakala"><span>2</span>Yakala</button>
+      <button data-tab="dinle"><span>3</span>Dinle</button>
+    </nav>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

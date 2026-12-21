@@ -1,6 +1,5 @@
 /* Ses İzi — Ana uygulama (tek dosya: worklet + worker gömülü) */
 
-// ---------- Gömülü AudioWorklet kodu ----------
 const WORKLET_CODE = `
 class CaptureProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -25,7 +24,6 @@ class CaptureProcessor extends AudioWorkletProcessor {
 registerProcessor('capture-processor', CaptureProcessor);
 `;
 
-// ---------- Gömülü DSP Worker kodu ----------
 const DSP_WORKER_CODE = `
 const CFG = {
   outRate: 16000,
@@ -43,7 +41,12 @@ const CFG = {
   hpfCutoff: 100,
   speechBandLo: 300,
   speechBandHi: 3400,
-  speechStreakReq: 4
+  speechStreakReq: 6,
+  periodicityMin: 0.5,
+  f0Min: 60,
+  f0Max: 400,
+  manualDelayMs: 150,
+  speechBandRatioMin: 0.45
 };
 
 let inRate = 48000;
@@ -55,6 +58,7 @@ let noiseInit = false;
 
 let mode = 'idle';
 let manualActive = false;
+let manualStartTime = 0;
 let sensitivity = 'normal';
 let activeProfile = null;
 
@@ -64,7 +68,6 @@ let learnSpeechSec = 0;
 let caught = false;
 let smoothScore = 0;
 let hangover = 0;
-
 let speechStreak = 0;
 
 const preRollBlocks = [];
@@ -72,7 +75,6 @@ let recBlocks = [];
 let recStart = 0;
 let recActive = false;
 
-// ---- 100 Hz Yüksek Geçiren Filtre (2. derece Butterworth biquad) ----
 let hpfX1 = 0, hpfX2 = 0, hpfY1 = 0, hpfY2 = 0;
 const HPF_B = (() => {
   const fs = CFG.outRate, fc = CFG.hpfCutoff, Q = 0.70710678;
@@ -205,13 +207,12 @@ function pullFrame() {
 }
 
 function computeFeatures(frame) {
-  // Enerji (HPF'li ham çerçeve)
   let energy = 0;
   for (let i = 0; i < frame.length; i++) energy += frame[i] * frame[i];
   energy /= frame.length;
   const db = 10 * Math.log10(energy + 1e-12);
 
-  // Konuşma bandı oranı (ön-vurgulama ÖNCESİ, ham Hamming'li FFT)
+  // Konuşma bandı oranı (HPF'li ham çerçeve)
   const rawWin = new Float32Array(frame.length);
   for (let i = 0; i < frame.length; i++) rawWin[i] = frame[i] * hamming[i];
   const reRaw = new Float32Array(CFG.fftSize);
@@ -228,7 +229,7 @@ function computeFeatures(frame) {
   }
   const speechBandRatio = totalPow > 0 ? speechPow / totalPow : 0;
 
-  // Ön-vurgulama 0.97
+  // Ön-vurgulama
   const pre = new Float32Array(frame.length);
   pre[0] = frame[0];
   for (let i = 1; i < frame.length; i++) pre[i] = frame[i] - 0.97 * frame[i - 1];
@@ -259,8 +260,9 @@ function computeFeatures(frame) {
     mfcc[k] = s;
   }
 
-  // F0
+  // F0 + periyodiklik (otokorelasyon)
   let f0 = 0;
+  let periodicity = 0;
   const minLag = Math.floor(CFG.outRate / 400);
   const maxLag = Math.floor(CFG.outRate / 60);
   let bestLag = 0, bestVal = 0;
@@ -273,28 +275,36 @@ function computeFeatures(frame) {
       const norm = s / (e0 + 1e-9);
       if (norm > bestVal) { bestVal = norm; bestLag = lag; }
     }
+    periodicity = bestVal;
     if (bestVal > 0.3 && bestLag > 0) f0 = CFG.outRate / bestLag;
   }
 
-  return { mfcc, f0, energy, db, speechBandRatio };
+  return { mfcc, f0, energy, db, speechBandRatio, periodicity };
 }
 
-function updateVad(db, speechBandRatio) {
-  if (!noiseInit) {
-    noiseFloor = Math.max(db, -65);
-    noiseInit = true;
-    return false;
-  }
-  // Gürültü tabanı SADECE sessiz çerçevelerde güncellenir
-  if (db < noiseFloor + 6) {
-    if (db < noiseFloor) noiseFloor = noiseFloor * 0.95 + db * 0.05;
-    else noiseFloor = noiseFloor * 0.999 + db * 0.001;
-  }
-  const margin = sensitivity === 'far' ? 8 : 12;
-  const absMin = sensitivity === 'far' ? -58 : -50;
+function updateVad(db, speechBandRatio, f0, periodicity) {
+  const margin = sensitivity === 'far' ? 6 : 8;
+  const absMin = sensitivity === 'far' ? -50 : -42;
+
   const energyOk = db > noiseFloor + margin && db > absMin;
-  const bandOk = speechBandRatio > 0.35;
-  return energyOk && bandOk;
+  const bandOk = speechBandRatio > CFG.speechBandRatioMin;
+  const periodicOk = periodicity >= CFG.periodicityMin
+                  && f0 >= CFG.f0Min && f0 <= CFG.f0Max;
+
+  const isSpeech = energyOk && bandOk && periodicOk;
+
+  // Gürültü tabanı SADECE konuşma olmayan çerçevelerde güncellenir
+  if (!isSpeech) {
+    if (!noiseInit) {
+      noiseFloor = db;
+      noiseInit = true;
+    } else if (db < noiseFloor) {
+      noiseFloor = noiseFloor * 0.95 + db * 0.05;
+    } else {
+      noiseFloor = noiseFloor * 0.999 + db * 0.001;
+    }
+  }
+  return isSpeech;
 }
 
 function matchScore(feat, profile) {
@@ -421,7 +431,14 @@ function finalizeProfile() {
 
 function processFrame(frame) {
   const feat = computeFeatures(frame);
-  const speechRaw = updateVad(feat.db, feat.speechBandRatio);
+  let speechRaw = updateVad(feat.db, feat.speechBandRatio, feat.f0, feat.periodicity);
+
+  // Manuel modda buton basıldıktan sonra ilk ~150ms'yi yoksay
+  if (mode === 'learn-manual' && manualActive) {
+    if (performance.now() - manualStartTime < CFG.manualDelayMs) {
+      speechRaw = false;
+    }
+  }
 
   if (speechRaw) speechStreak++;
   else speechStreak = 0;
@@ -477,6 +494,7 @@ self.onmessage = (e) => {
       resamplePos = 0; resampleLast = 0;
       qBuf = new Float32Array(0); qLen = 0;
       hpfX1 = hpfX2 = hpfY1 = hpfY2 = 0;
+      noiseFloor = -70;
       noiseInit = false;
       speechStreak = 0;
       self.postMessage({ type: 'ready' });
@@ -499,7 +517,10 @@ self.onmessage = (e) => {
 
     case 'setManualActive':
       manualActive = !!m.active;
-      if (manualActive) speechStreak = 0;
+      if (manualActive) {
+        manualStartTime = performance.now();
+        speechStreak = 0;
+      }
       break;
 
     case 'reset':
@@ -700,7 +721,6 @@ async function startMic() {
 
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   await audioCtx.resume();
-
   await audioCtx.audioWorklet.addModule(getWorkletURL());
 
   if (!worker) {
@@ -717,7 +737,6 @@ async function startMic() {
   };
 
   sourceNode.connect(workletNode);
-  // destination'a bağlanmaz → sıfır hoparlör çıkışı
 
   $('#recIndicator').classList.remove('hidden');
   await acquireWakeLock();

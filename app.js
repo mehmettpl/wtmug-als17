@@ -40,13 +40,17 @@ const CFG = {
   numMel: 24,
   numMfcc: 12,
   fftSize: 512,
+  hpfCutoff: 100,
+  speechBandLo: 300,
+  speechBandHi: 3400,
+  speechStreakReq: 4
 };
 
 let inRate = 48000;
 let ratio = inRate / CFG.outRate;
 let resamplePos = 0, resampleLast = 0;
 
-let noiseFloor = 1e-4;
+let noiseFloor = -70;
 let noiseInit = false;
 
 let mode = 'idle';
@@ -61,10 +65,41 @@ let caught = false;
 let smoothScore = 0;
 let hangover = 0;
 
+let speechStreak = 0;
+
 const preRollBlocks = [];
 let recBlocks = [];
 let recStart = 0;
 let recActive = false;
+
+// ---- 100 Hz Yüksek Geçiren Filtre (2. derece Butterworth biquad) ----
+let hpfX1 = 0, hpfX2 = 0, hpfY1 = 0, hpfY2 = 0;
+const HPF_B = (() => {
+  const fs = CFG.outRate, fc = CFG.hpfCutoff, Q = 0.70710678;
+  const w0 = 2 * Math.PI * fc / fs;
+  const alpha = Math.sin(w0) / (2 * Q);
+  const cosw = Math.cos(w0);
+  const b0 = (1 + cosw) / 2;
+  const b1 = -(1 + cosw);
+  const b2 = (1 + cosw) / 2;
+  const a0 = 1 + alpha;
+  const a1 = -2 * cosw;
+  const a2 = 1 - alpha;
+  return [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0];
+})();
+
+function applyHPF(input) {
+  const out = new Float32Array(input.length);
+  const [b0, b1, b2, a1, a2] = HPF_B;
+  for (let i = 0; i < input.length; i++) {
+    const x = input[i];
+    const y = b0 * x + b1 * hpfX1 + b2 * hpfX2 - a1 * hpfY1 - a2 * hpfY2;
+    hpfX2 = hpfX1; hpfX1 = x;
+    hpfY2 = hpfY1; hpfY1 = y;
+    out[i] = y;
+  }
+  return out;
+}
 
 const melFilters = buildMelFilters(CFG.numMel, CFG.fftSize, CFG.outRate, 0, CFG.outRate / 2);
 const hamming = buildHamming(CFG.frameLen);
@@ -170,11 +205,30 @@ function pullFrame() {
 }
 
 function computeFeatures(frame) {
+  // Enerji (HPF'li ham çerçeve)
   let energy = 0;
   for (let i = 0; i < frame.length; i++) energy += frame[i] * frame[i];
   energy /= frame.length;
   const db = 10 * Math.log10(energy + 1e-12);
 
+  // Konuşma bandı oranı (ön-vurgulama ÖNCESİ, ham Hamming'li FFT)
+  const rawWin = new Float32Array(frame.length);
+  for (let i = 0; i < frame.length; i++) rawWin[i] = frame[i] * hamming[i];
+  const reRaw = new Float32Array(CFG.fftSize);
+  const imRaw = new Float32Array(CFG.fftSize);
+  reRaw.set(rawWin);
+  fft(reRaw, imRaw);
+  const loBin = Math.max(1, Math.floor(CFG.speechBandLo * CFG.fftSize / CFG.outRate));
+  const hiBin = Math.min(CFG.fftSize / 2, Math.ceil(CFG.speechBandHi * CFG.fftSize / CFG.outRate));
+  let totalPow = 0, speechPow = 0;
+  for (let k = 0; k < CFG.fftSize / 2 + 1; k++) {
+    const p = reRaw[k] * reRaw[k] + imRaw[k] * imRaw[k];
+    totalPow += p;
+    if (k >= loBin && k <= hiBin) speechPow += p;
+  }
+  const speechBandRatio = totalPow > 0 ? speechPow / totalPow : 0;
+
+  // Ön-vurgulama 0.97
   const pre = new Float32Array(frame.length);
   pre[0] = frame[0];
   for (let i = 1; i < frame.length; i++) pre[i] = frame[i] - 0.97 * frame[i - 1];
@@ -205,6 +259,7 @@ function computeFeatures(frame) {
     mfcc[k] = s;
   }
 
+  // F0
   let f0 = 0;
   const minLag = Math.floor(CFG.outRate / 400);
   const maxLag = Math.floor(CFG.outRate / 60);
@@ -221,15 +276,25 @@ function computeFeatures(frame) {
     if (bestVal > 0.3 && bestLag > 0) f0 = CFG.outRate / bestLag;
   }
 
-  return { mfcc, f0, energy, db };
+  return { mfcc, f0, energy, db, speechBandRatio };
 }
 
-function updateVad(db) {
-  if (!noiseInit) { noiseFloor = db; noiseInit = true; }
-  if (db < noiseFloor) noiseFloor = noiseFloor * 0.95 + db * 0.05;
-  else noiseFloor = noiseFloor * 0.999 + db * 0.001;
-  const threshold = noiseFloor + (sensitivity === 'far' ? 6 : 10);
-  return db > threshold;
+function updateVad(db, speechBandRatio) {
+  if (!noiseInit) {
+    noiseFloor = Math.max(db, -65);
+    noiseInit = true;
+    return false;
+  }
+  // Gürültü tabanı SADECE sessiz çerçevelerde güncellenir
+  if (db < noiseFloor + 6) {
+    if (db < noiseFloor) noiseFloor = noiseFloor * 0.95 + db * 0.05;
+    else noiseFloor = noiseFloor * 0.999 + db * 0.001;
+  }
+  const margin = sensitivity === 'far' ? 8 : 12;
+  const absMin = sensitivity === 'far' ? -58 : -50;
+  const energyOk = db > noiseFloor + margin && db > absMin;
+  const bandOk = speechBandRatio > 0.35;
+  return energyOk && bandOk;
 }
 
 function matchScore(feat, profile) {
@@ -356,7 +421,11 @@ function finalizeProfile() {
 
 function processFrame(frame) {
   const feat = computeFeatures(frame);
-  const speech = updateVad(feat.db);
+  const speechRaw = updateVad(feat.db, feat.speechBandRatio);
+
+  if (speechRaw) speechStreak++;
+  else speechStreak = 0;
+  const speech = speechStreak >= CFG.speechStreakReq;
 
   self.postMessage({ type: 'level', db: feat.db });
 
@@ -387,10 +456,7 @@ function processFrame(frame) {
     }
 
     preRollBlocks.push(frame.slice());
-    while (preRollBlocks.length > CFG.preRollFrames) {
-      preRollBlocks.shift();
-    }
-
+    while (preRollBlocks.length > CFG.preRollFrames) preRollBlocks.shift();
     if (recActive) recBlocks.push(frame.slice());
 
     self.postMessage({
@@ -410,6 +476,9 @@ self.onmessage = (e) => {
       ratio = inRate / CFG.outRate;
       resamplePos = 0; resampleLast = 0;
       qBuf = new Float32Array(0); qLen = 0;
+      hpfX1 = hpfX2 = hpfY1 = hpfY2 = 0;
+      noiseInit = false;
+      speechStreak = 0;
       self.postMessage({ type: 'ready' });
       break;
 
@@ -417,6 +486,7 @@ self.onmessage = (e) => {
       mode = m.mode;
       sensitivity = m.sensitivity || 'normal';
       if (m.profile) activeProfile = m.profile;
+      speechStreak = 0;
       if (mode === 'capture') {
         learnFrames = []; learnSpeechSec = 0;
         caught = false; smoothScore = 0; hangover = 0;
@@ -429,18 +499,21 @@ self.onmessage = (e) => {
 
     case 'setManualActive':
       manualActive = !!m.active;
+      if (manualActive) speechStreak = 0;
       break;
 
     case 'reset':
       learnFrames = []; learnSpeechSec = 0;
       preRollBlocks.length = 0; recActive = false;
       caught = false; smoothScore = 0; hangover = 0;
+      speechStreak = 0;
       break;
 
     case 'processChunk': {
       const input = new Float32Array(m.samples);
       const res = resampleChunk(input);
-      pushSamples(res);
+      const filtered = applyHPF(res);
+      pushSamples(filtered);
       for (;;) {
         const frame = pullFrame();
         if (!frame) break;
@@ -628,10 +701,8 @@ async function startMic() {
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   await audioCtx.resume();
 
-  // Gömülü AudioWorklet'i yükle
   await audioCtx.audioWorklet.addModule(getWorkletURL());
 
-  // Gömülü Worker'ı oluştur
   if (!worker) {
     worker = new Worker(getWorkerURL());
     worker.onmessage = onWorkerMessage;
@@ -646,7 +717,7 @@ async function startMic() {
   };
 
   sourceNode.connect(workletNode);
-  // workletNode destination'a bağlanmaz → sıfır hoparlör çıkışı
+  // destination'a bağlanmaz → sıfır hoparlör çıkışı
 
   $('#recIndicator').classList.remove('hidden');
   await acquireWakeLock();

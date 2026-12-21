@@ -30,7 +30,8 @@ const CFG = {
   frameLen: 400,
   hopLen: 160,
   preRollFrames: 140,
-  learnTargetSec: 5,
+  learnTargetSecAuto: 5,
+  learnTargetSecManual: 2.5,
   hangoverFrames: 50,
   enterTh: 0.72,
   exitTh: 0.55,
@@ -41,12 +42,14 @@ const CFG = {
   hpfCutoff: 100,
   speechBandLo: 300,
   speechBandHi: 3400,
-  speechStreakReq: 6,
-  periodicityMin: 0.5,
+  speechStreakReqAuto: 6,
+  speechStreakReqManual: 3,
+  speechHangover: 30,
+  periodicityMin: 0.35,
   f0Min: 60,
   f0Max: 400,
-  manualDelayMs: 150,
-  speechBandRatioMin: 0.45
+  manualDelayMs: 80,
+  speechBandRatioMin: 0.30
 };
 
 let inRate = 48000;
@@ -69,6 +72,7 @@ let caught = false;
 let smoothScore = 0;
 let hangover = 0;
 let speechStreak = 0;
+let speechHangoverCounter = 0;
 
 const preRollBlocks = [];
 let recBlocks = [];
@@ -212,7 +216,6 @@ function computeFeatures(frame) {
   energy /= frame.length;
   const db = 10 * Math.log10(energy + 1e-12);
 
-  // Konuşma bandı oranı (HPF'li ham çerçeve)
   const rawWin = new Float32Array(frame.length);
   for (let i = 0; i < frame.length; i++) rawWin[i] = frame[i] * hamming[i];
   const reRaw = new Float32Array(CFG.fftSize);
@@ -229,7 +232,6 @@ function computeFeatures(frame) {
   }
   const speechBandRatio = totalPow > 0 ? speechPow / totalPow : 0;
 
-  // Ön-vurgulama
   const pre = new Float32Array(frame.length);
   pre[0] = frame[0];
   for (let i = 1; i < frame.length; i++) pre[i] = frame[i] - 0.97 * frame[i - 1];
@@ -260,7 +262,6 @@ function computeFeatures(frame) {
     mfcc[k] = s;
   }
 
-  // F0 + periyodiklik (otokorelasyon)
   let f0 = 0;
   let periodicity = 0;
   const minLag = Math.floor(CFG.outRate / 400);
@@ -287,13 +288,16 @@ function updateVad(db, speechBandRatio, f0, periodicity) {
   const absMin = sensitivity === 'far' ? -50 : -42;
 
   const energyOk = db > noiseFloor + margin && db > absMin;
-  const bandOk = speechBandRatio > CFG.speechBandRatioMin;
-  const periodicOk = periodicity >= CFG.periodicityMin
-                  && f0 >= CFG.f0Min && f0 <= CFG.f0Max;
+
+  const isManual = (mode === 'learn-manual' && manualActive);
+  const bandMin = isManual ? CFG.speechBandRatioMin : CFG.speechBandRatioMin + 0.10;
+  const periodMin = isManual ? CFG.periodicityMin : CFG.periodicityMin + 0.10;
+
+  const bandOk = speechBandRatio > bandMin;
+  const periodicOk = periodicity >= periodMin && f0 >= CFG.f0Min && f0 <= CFG.f0Max;
 
   const isSpeech = energyOk && bandOk && periodicOk;
 
-  // Gürültü tabanı SADECE konuşma olmayan çerçevelerde güncellenir
   if (!isSpeech) {
     if (!noiseInit) {
       noiseFloor = db;
@@ -381,7 +385,7 @@ function encodeWav(samples, sr) {
 }
 
 function checkLearnDone() {
-  const targetSec = CFG.learnTargetSec;
+  const targetSec = (mode === 'learn-manual') ? CFG.learnTargetSecManual : CFG.learnTargetSecAuto;
   const pct = Math.min(100, Math.round((learnSpeechSec / targetSec) * 100));
   self.postMessage({ type: 'learnProgress', percent: pct, sec: learnSpeechSec });
   if (learnSpeechSec >= targetSec) {
@@ -433,16 +437,24 @@ function processFrame(frame) {
   const feat = computeFeatures(frame);
   let speechRaw = updateVad(feat.db, feat.speechBandRatio, feat.f0, feat.periodicity);
 
-  // Manuel modda buton basıldıktan sonra ilk ~150ms'yi yoksay
   if (mode === 'learn-manual' && manualActive) {
     if (performance.now() - manualStartTime < CFG.manualDelayMs) {
       speechRaw = false;
     }
   }
 
-  if (speechRaw) speechStreak++;
-  else speechStreak = 0;
-  const speech = speechStreak >= CFG.speechStreakReq;
+  const streakReq = (mode === 'learn-manual') ? CFG.speechStreakReqManual : CFG.speechStreakReqAuto;
+
+  if (speechRaw) {
+    speechStreak++;
+    speechHangoverCounter = 0;
+  } else {
+    speechHangoverCounter++;
+    if (speechHangoverCounter >= CFG.speechHangover) {
+      speechStreak = 0;
+    }
+  }
+  const speech = speechStreak >= streakReq;
 
   self.postMessage({ type: 'level', db: feat.db });
 
@@ -497,6 +509,7 @@ self.onmessage = (e) => {
       noiseFloor = -70;
       noiseInit = false;
       speechStreak = 0;
+      speechHangoverCounter = 0;
       self.postMessage({ type: 'ready' });
       break;
 
@@ -505,6 +518,7 @@ self.onmessage = (e) => {
       sensitivity = m.sensitivity || 'normal';
       if (m.profile) activeProfile = m.profile;
       speechStreak = 0;
+      speechHangoverCounter = 0;
       if (mode === 'capture') {
         learnFrames = []; learnSpeechSec = 0;
         caught = false; smoothScore = 0; hangover = 0;
@@ -520,6 +534,7 @@ self.onmessage = (e) => {
       if (manualActive) {
         manualStartTime = performance.now();
         speechStreak = 0;
+        speechHangoverCounter = 0;
       }
       break;
 
@@ -528,6 +543,7 @@ self.onmessage = (e) => {
       preRollBlocks.length = 0; recActive = false;
       caught = false; smoothScore = 0; hangover = 0;
       speechStreak = 0;
+      speechHangoverCounter = 0;
       break;
 
     case 'processChunk': {

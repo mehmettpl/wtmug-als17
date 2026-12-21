@@ -285,16 +285,23 @@ function computeFeatures(frame) {
 }
 
 function updateVad(db, speechBandRatio, f0, periodicity) {
-  const isManual = (mode === 'learn-manual' && manualActive);
+  const isManual = (mode === 'learn-manual');
 
   if (isManual) {
-    // Manuel mod: sadece gürültü tabanının 6 dB üstü veya -45 dB üstü yeterli
-    const energyOk = (db > -45) && (db > noiseFloor + 6);
-    if (!energyOk) {
-      if (!noiseInit) { noiseFloor = db; noiseInit = true; }
-      else { noiseFloor = noiseFloor * 0.92 + db * 0.08; }
+    // Butona basılı DEĞİLKEN gerçek oda gürültüsünü sürekli öğren
+    if (!manualActive) {
+      if (!noiseInit) {
+        noiseFloor = db;
+        noiseInit = true;
+      } else {
+        noiseFloor = noiseFloor * 0.85 + db * 0.15;
+      }
+      return false;
     }
-    return energyOk;
+
+    // Butona basılıyken: gerçek oda gürültüsünün +10 dB üstü konuşma sayılır
+    const threshold = noiseFloor + 10;
+    return db > threshold;
   }
 
   // Otomatik ve Yakalama modu
@@ -444,10 +451,15 @@ function processFrame(frame) {
   const feat = computeFeatures(frame);
   let speechRaw = updateVad(feat.db, feat.speechBandRatio, feat.f0, feat.periodicity);
 
-  self.postMessage({ type: 'level', db: feat.db });
+  self.postMessage({
+    type: 'level',
+    db: feat.db,
+    noise: noiseFloor,
+    mode,
+  });
 
-  if (mode === 'learn-manual' && manualActive) {
-    if (speechRaw) {
+  if (mode === 'learn-manual') {
+    if (manualActive && speechRaw) {
       learnFrames.push(feat);
       learnSpeechSec += CFG.hopLen / CFG.outRate;
       checkLearnDone();
@@ -790,7 +802,7 @@ function onWorkerMessage(e) {
   const m = e.data;
   switch (m.type) {
     case 'level':
-      updateLevelUI(m.db);
+      updateLevelUI(m.db, m.noise, m.mode);
       break;
     case 'learnProgress':
       updateLearnProgress(m.percent, m.sec);
@@ -816,8 +828,6 @@ function updateLearnProgress(percent, sec) {
   const mPct = $('#manualPercent');
   if (mBar) mBar.style.width = percent + '%';
   if (mPct) mPct.textContent = percent + '%';
-  const mInfo = $('#manualInfo');
-  if (mInfo) mInfo.textContent = `${sec.toFixed(1)} sn`;
 }
 
 async function onLearnComplete(profile) {
@@ -968,12 +978,20 @@ function refreshCaptureTargets() {
   else if (state.profiles.length) { sel.value = String(state.profiles[0].id); state.captureTargetId = state.profiles[0].id; }
 }
 
-function updateLevelUI(db) {
+function updateLevelUI(db, noise, mode) {
   const pct = Math.max(0, Math.min(100, (db + 80) * 1.25));
   const bar = $('#meterLevel');
   if (bar) bar.style.width = pct + '%';
   const txt = $('#levelDb');
   if (txt) txt.textContent = isFinite(db) ? `${db.toFixed(1)} dB` : '-∞ dB';
+
+  if (mode === 'learn-manual') {
+    const mInfo = $('#manualInfo');
+    if (mInfo && isFinite(db) && isFinite(noise)) {
+      const th = (noise + 10).toFixed(0);
+      mInfo.textContent = `Ses: ${db.toFixed(0)} dB | Eşik: ${th} dB`;
+    }
+  }
 }
 
 function updateCaptureUI(m) {

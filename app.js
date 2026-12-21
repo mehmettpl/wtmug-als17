@@ -43,14 +43,14 @@ const CFG = {
   speechBandLo: 300,
   speechBandHi: 3400,
   speechStreakReqAuto: 6,
-  speechStreakReqManual: 8,
+  speechStreakReqManual: 4,
   speechHangover: 30,
-  speechHangoverManual: 2,
-  periodicityMin: 0.55,
-  f0Min: 75,
-  f0Max: 350,
-  manualDelayMs: 180,
-  speechBandRatioMin: 0.48
+  speechHangoverManual: 3,
+  periodicityMin: 0.40,
+  f0Min: 65,
+  f0Max: 380,
+  manualDelayMs: 120,
+  speechBandRatioMin: 0.38
 };
 
 let inRate = 48000;
@@ -286,8 +286,8 @@ function computeFeatures(frame) {
 
 function updateVad(db, speechBandRatio, f0, periodicity) {
   const isManual = (mode === 'learn-manual' && manualActive);
-  const margin = isManual ? 14 : (sensitivity === 'far' ? 6 : 8);
-  const absMin = isManual ? -28 : (sensitivity === 'far' ? -50 : -42);
+  const margin = isManual ? 10 : (sensitivity === 'far' ? 6 : 8);
+  const absMin = isManual ? -36 : (sensitivity === 'far' ? -50 : -42);
 
   const energyOk = db > noiseFloor + margin && db > absMin;
 

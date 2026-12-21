@@ -286,17 +286,23 @@ function computeFeatures(frame) {
 
 function updateVad(db, speechBandRatio, f0, periodicity) {
   const isManual = (mode === 'learn-manual' && manualActive);
-  const margin = isManual ? 10 : (sensitivity === 'far' ? 6 : 8);
-  const absMin = isManual ? -36 : (sensitivity === 'far' ? -50 : -42);
 
+  if (isManual) {
+    // Manuel mod: sadece gürültü tabanının 6 dB üstü veya -45 dB üstü yeterli
+    const energyOk = (db > -45) && (db > noiseFloor + 6);
+    if (!energyOk) {
+      if (!noiseInit) { noiseFloor = db; noiseInit = true; }
+      else { noiseFloor = noiseFloor * 0.92 + db * 0.08; }
+    }
+    return energyOk;
+  }
+
+  // Otomatik ve Yakalama modu
+  const margin = sensitivity === 'far' ? 6 : 8;
+  const absMin = sensitivity === 'far' ? -50 : -42;
   const energyOk = db > noiseFloor + margin && db > absMin;
-
-  const bandMin = isManual ? CFG.speechBandRatioMin : 0.40;
-  const periodMin = isManual ? CFG.periodicityMin : 0.42;
-
-  const bandOk = speechBandRatio > bandMin;
-  const periodicOk = periodicity >= periodMin && f0 >= CFG.f0Min && f0 <= CFG.f0Max;
-
+  const bandOk = speechBandRatio > 0.40;
+  const periodicOk = periodicity >= 0.42 && f0 >= 65 && f0 <= 380;
   const isSpeech = energyOk && bandOk && periodicOk;
 
   if (!isSpeech) {
@@ -304,9 +310,9 @@ function updateVad(db, speechBandRatio, f0, periodicity) {
       noiseFloor = db;
       noiseInit = true;
     } else if (db < noiseFloor) {
-      noiseFloor = noiseFloor * 0.90 + db * 0.10;
+      noiseFloor = noiseFloor * 0.95 + db * 0.05;
     } else {
-      noiseFloor = noiseFloor * 0.995 + db * 0.005;
+      noiseFloor = noiseFloor * 0.999 + db * 0.001;
     }
   }
   return isSpeech;
@@ -438,14 +444,19 @@ function processFrame(frame) {
   const feat = computeFeatures(frame);
   let speechRaw = updateVad(feat.db, feat.speechBandRatio, feat.f0, feat.periodicity);
 
+  self.postMessage({ type: 'level', db: feat.db });
+
   if (mode === 'learn-manual' && manualActive) {
-    if (performance.now() - manualStartTime < CFG.manualDelayMs) {
-      speechRaw = false;
+    if (speechRaw) {
+      learnFrames.push(feat);
+      learnSpeechSec += CFG.hopLen / CFG.outRate;
+      checkLearnDone();
     }
+    return;
   }
 
-  const streakReq = (mode === 'learn-manual') ? CFG.speechStreakReqManual : CFG.speechStreakReqAuto;
-  const hangoverReq = (mode === 'learn-manual') ? CFG.speechHangoverManual : CFG.speechHangover;
+  const streakReq = CFG.speechStreakReqAuto;
+  const hangoverReq = CFG.speechHangover;
 
   if (speechRaw) {
     speechStreak++;
@@ -458,19 +469,8 @@ function processFrame(frame) {
   }
   const speech = speechStreak >= streakReq;
 
-  self.postMessage({ type: 'level', db: feat.db });
-
   if (mode === 'learn-auto') {
     if (speech) {
-      learnFrames.push(feat);
-      learnSpeechSec += CFG.hopLen / CFG.outRate;
-      checkLearnDone();
-    }
-    return;
-  }
-
-  if (mode === 'learn-manual' && manualActive) {
-    if (speech && speechRaw) {
       learnFrames.push(feat);
       learnSpeechSec += CFG.hopLen / CFG.outRate;
       checkLearnDone();
@@ -1338,10 +1338,13 @@ function bindEvents() {
     hold.classList.toggle('pressed', v);
     worker?.postMessage({ type: 'setManualActive', active: v });
   };
-  hold.addEventListener('pointerdown', (e) => { e.preventDefault(); setManual(true); });
+  hold.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    try { hold.setPointerCapture(e.pointerId); } catch {}
+    setManual(true);
+  });
   hold.addEventListener('pointerup', (e) => { e.preventDefault(); setManual(false); });
   hold.addEventListener('pointercancel', () => setManual(false));
-  hold.addEventListener('pointerleave', () => setManual(false));
 
   $('#captureTarget').onchange = (e) => { state.captureTargetId = e.target.value; };
   $('#sensitivitySeg').onclick = (e) => {

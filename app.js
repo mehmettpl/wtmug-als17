@@ -43,13 +43,14 @@ const CFG = {
   speechBandLo: 300,
   speechBandHi: 3400,
   speechStreakReqAuto: 6,
-  speechStreakReqManual: 3,
+  speechStreakReqManual: 5,
   speechHangover: 30,
-  periodicityMin: 0.35,
+  speechHangoverManual: 4,
+  periodicityMin: 0.42,
   f0Min: 60,
   f0Max: 400,
-  manualDelayMs: 80,
-  speechBandRatioMin: 0.30
+  manualDelayMs: 120,
+  speechBandRatioMin: 0.40
 };
 
 let inRate = 48000;
@@ -284,14 +285,14 @@ function computeFeatures(frame) {
 }
 
 function updateVad(db, speechBandRatio, f0, periodicity) {
-  const margin = sensitivity === 'far' ? 6 : 8;
-  const absMin = sensitivity === 'far' ? -50 : -42;
+  const isManual = (mode === 'learn-manual' && manualActive);
+  const margin = isManual ? 11 : (sensitivity === 'far' ? 6 : 8);
+  const absMin = isManual ? -38 : (sensitivity === 'far' ? -50 : -42);
 
   const energyOk = db > noiseFloor + margin && db > absMin;
 
-  const isManual = (mode === 'learn-manual' && manualActive);
-  const bandMin = isManual ? CFG.speechBandRatioMin : CFG.speechBandRatioMin + 0.10;
-  const periodMin = isManual ? CFG.periodicityMin : CFG.periodicityMin + 0.10;
+  const bandMin = isManual ? CFG.speechBandRatioMin : CFG.speechBandRatioMin + 0.05;
+  const periodMin = isManual ? CFG.periodicityMin : CFG.periodicityMin + 0.05;
 
   const bandOk = speechBandRatio > bandMin;
   const periodicOk = periodicity >= periodMin && f0 >= CFG.f0Min && f0 <= CFG.f0Max;
@@ -444,13 +445,14 @@ function processFrame(frame) {
   }
 
   const streakReq = (mode === 'learn-manual') ? CFG.speechStreakReqManual : CFG.speechStreakReqAuto;
+  const hangoverReq = (mode === 'learn-manual') ? CFG.speechHangoverManual : CFG.speechHangover;
 
   if (speechRaw) {
     speechStreak++;
     speechHangoverCounter = 0;
   } else {
     speechHangoverCounter++;
-    if (speechHangoverCounter >= CFG.speechHangover) {
+    if (speechHangoverCounter >= hangoverReq) {
       speechStreak = 0;
     }
   }
@@ -458,8 +460,17 @@ function processFrame(frame) {
 
   self.postMessage({ type: 'level', db: feat.db });
 
-  if (mode === 'learn-auto' || (mode === 'learn-manual' && manualActive)) {
+  if (mode === 'learn-auto') {
     if (speech) {
+      learnFrames.push(feat);
+      learnSpeechSec += CFG.hopLen / CFG.outRate;
+      checkLearnDone();
+    }
+    return;
+  }
+
+  if (mode === 'learn-manual' && manualActive) {
+    if (speech && speechRaw) {
       learnFrames.push(feat);
       learnSpeechSec += CFG.hopLen / CFG.outRate;
       checkLearnDone();

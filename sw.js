@@ -1,12 +1,10 @@
-const CACHE = 'ses-izi-v2';
+const CACHE = 'ses-izi-v3';
 const APP_SHELL = [
   './',
   './index.html',
   './styles.css',
   './app.js',
   './manifest.json',
-  './worklets/capture-processor.js',
-  './workers/dsp-worker.js',
 ];
 
 self.addEventListener('install', (e) => {
@@ -29,7 +27,6 @@ self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET') return;
 
-  // Transformers.js / CDN / model dosyaları: cache-first, arka planda güncelle
   const url = new URL(req.url);
   const isCDN = url.hostname.includes('jsdelivr') || url.hostname.includes('huggingface')
              || url.hostname.includes('cdn-lfs') || url.hostname.includes('unpkg');
@@ -47,7 +44,6 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // Uygulama kabuğu: cache-first + network fallback
   e.respondWith((async () => {
     const cached = await caches.match(req, { ignoreSearch: true });
     if (cached) return cached;

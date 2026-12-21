@@ -1,19 +1,464 @@
-/* Ses İzi — Ana uygulama
-   - IndexedDB (profiles, recordings, transcripts)
-   - Mikrofon akışı (ham ayarlar + AudioWorklet)
-   - DSP Worker yönetimi
-   - 3 sekmeli arayüz
-   - Whisper (transformers.js) ve Bulut AI transkripsiyon
-*/
+/* Ses İzi — Ana uygulama (tek dosya: worklet + worker gömülü) */
 
-// ---------- Sabitler ----------
+// ---------- Gömülü AudioWorklet kodu ----------
+const WORKLET_CODE = `
+class CaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.buffer = new Float32Array(1024);
+    this.offset = 0;
+  }
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || !input[0]) return true;
+    const ch = input[0];
+    for (let i = 0; i < ch.length; i++) {
+      this.buffer[this.offset++] = ch[i];
+      if (this.offset >= this.buffer.length) {
+        this.port.postMessage(this.buffer.slice());
+        this.offset = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('capture-processor', CaptureProcessor);
+`;
+
+// ---------- Gömülü DSP Worker kodu ----------
+const DSP_WORKER_CODE = `
+const CFG = {
+  outRate: 16000,
+  frameLen: 400,
+  hopLen: 160,
+  preRollFrames: 140,
+  learnTargetSec: 5,
+  hangoverFrames: 50,
+  enterTh: 0.72,
+  exitTh: 0.55,
+  smoothAlpha: 0.3,
+  numMel: 24,
+  numMfcc: 12,
+  fftSize: 512,
+};
+
+let inRate = 48000;
+let ratio = inRate / CFG.outRate;
+let resamplePos = 0, resampleLast = 0;
+
+let noiseFloor = 1e-4;
+let noiseInit = false;
+
+let mode = 'idle';
+let manualActive = false;
+let sensitivity = 'normal';
+let activeProfile = null;
+
+let learnFrames = [];
+let learnSpeechSec = 0;
+
+let caught = false;
+let smoothScore = 0;
+let hangover = 0;
+
+const preRollBlocks = [];
+let recBlocks = [];
+let recStart = 0;
+let recActive = false;
+
+const melFilters = buildMelFilters(CFG.numMel, CFG.fftSize, CFG.outRate, 0, CFG.outRate / 2);
+const hamming = buildHamming(CFG.frameLen);
+const dctTable = buildDCT(CFG.numMel, CFG.numMfcc);
+
+function hzToMel(hz) { return 2595 * Math.log10(1 + hz / 700); }
+function melToHz(m) { return 700 * (Math.pow(10, m / 2595) - 1); }
+
+function buildMelFilters(n, fftN, sr, low, high) {
+  const loMel = hzToMel(low), hiMel = hzToMel(high);
+  const pts = [];
+  for (let i = 0; i < n + 2; i++) pts.push(loMel + (hiMel - loMel) * i / (n + 1));
+  const hz = pts.map(melToHz);
+  const bins = hz.map((h) => Math.floor((fftN + 1) * h / sr));
+  const filters = [];
+  for (let i = 0; i < n; i++) {
+    const f = new Float32Array(fftN / 2 + 1);
+    const a = bins[i], b = bins[i + 1], c = bins[i + 2];
+    for (let k = a; k < b; k++) f[k] = (k - a) / Math.max(1, b - a);
+    for (let k = b; k < c; k++) f[k] = (c - k) / Math.max(1, c - b);
+    filters.push(f);
+  }
+  return filters;
+}
+
+function buildHamming(n) {
+  const w = new Float32Array(n);
+  for (let i = 0; i < n; i++) w[i] = 0.54 - 0.46 * Math.cos(2 * Math.PI * i / (n - 1));
+  return w;
+}
+
+function buildDCT(nIn, nOut) {
+  const t = new Float32Array(nIn * nOut);
+  for (let k = 0; k < nOut; k++)
+    for (let n = 0; n < nIn; n++)
+      t[k * nIn + n] = Math.cos(Math.PI * k * (n + 0.5) / nIn);
+  return t;
+}
+
+function fft(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      const tr = re[i]; re[i] = re[j]; re[j] = tr;
+      const ti = im[i]; im[i] = im[j]; im[j] = ti;
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len;
+    const wR = Math.cos(ang), wI = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cR = 1, cI = 0;
+      for (let j = 0; j < len / 2; j++) {
+        const uR = re[i + j], uI = im[i + j];
+        const vR = re[i + j + len / 2] * cR - im[i + j + len / 2] * cI;
+        const vI = re[i + j + len / 2] * cI + im[i + j + len / 2] * cR;
+        re[i + j] = uR + vR; im[i + j] = uI + vI;
+        re[i + j + len / 2] = uR - vR; im[i + j + len / 2] = uI - vI;
+        const nR = cR * wR - cI * wI; cI = cR * wI + cI * wR; cR = nR;
+      }
+    }
+  }
+}
+
+function resampleChunk(input) {
+  const out = [];
+  while (resamplePos < input.length) {
+    const i = Math.floor(resamplePos);
+    const frac = resamplePos - i;
+    const s0 = i === 0 ? resampleLast : input[i - 1];
+    const s1 = input[i];
+    out.push(s0 + (s1 - s0) * frac);
+    resamplePos += ratio;
+  }
+  resamplePos -= input.length;
+  resampleLast = input[input.length - 1];
+  return new Float32Array(out);
+}
+
+let qBuf = new Float32Array(0);
+let qLen = 0;
+
+function pushSamples(s) {
+  const need = qLen + s.length;
+  if (qBuf.length < need) {
+    const nb = new Float32Array(Math.max(need, qBuf.length * 2));
+    nb.set(qBuf.subarray(0, qLen));
+    qBuf = nb;
+  }
+  qBuf.set(s, qLen);
+  qLen = need;
+}
+
+function pullFrame() {
+  if (qLen < CFG.frameLen) return null;
+  const frame = qBuf.slice(0, CFG.frameLen);
+  qBuf.copyWithin(0, CFG.hopLen, qLen);
+  qLen -= CFG.hopLen;
+  return frame;
+}
+
+function computeFeatures(frame) {
+  let energy = 0;
+  for (let i = 0; i < frame.length; i++) energy += frame[i] * frame[i];
+  energy /= frame.length;
+  const db = 10 * Math.log10(energy + 1e-12);
+
+  const pre = new Float32Array(frame.length);
+  pre[0] = frame[0];
+  for (let i = 1; i < frame.length; i++) pre[i] = frame[i] - 0.97 * frame[i - 1];
+
+  const win = new Float32Array(frame.length);
+  for (let i = 0; i < frame.length; i++) win[i] = pre[i] * hamming[i];
+
+  const re = new Float32Array(CFG.fftSize);
+  const im = new Float32Array(CFG.fftSize);
+  re.set(win);
+  fft(re, im);
+  const mag = new Float32Array(CFG.fftSize / 2 + 1);
+  for (let k = 0; k < mag.length; k++) mag[k] = Math.sqrt(re[k] * re[k] + im[k] * im[k]);
+
+  const melE = new Float32Array(CFG.numMel);
+  for (let m = 0; m < CFG.numMel; m++) {
+    let s = 0;
+    const f = melFilters[m];
+    for (let k = 0; k < mag.length; k++) s += mag[k] * mag[k] * f[k];
+    melE[m] = Math.log(s + 1e-10);
+  }
+
+  const mfcc = new Float32Array(CFG.numMfcc);
+  for (let k = 0; k < CFG.numMfcc; k++) {
+    let s = 0;
+    const off = k * CFG.numMel;
+    for (let n = 0; n < CFG.numMel; n++) s += melE[n] * dctTable[off + n];
+    mfcc[k] = s;
+  }
+
+  let f0 = 0;
+  const minLag = Math.floor(CFG.outRate / 400);
+  const maxLag = Math.floor(CFG.outRate / 60);
+  let bestLag = 0, bestVal = 0;
+  let e0 = 0;
+  for (let i = 0; i < frame.length; i++) e0 += frame[i] * frame[i];
+  if (e0 > 1e-6) {
+    for (let lag = minLag; lag < Math.min(maxLag, frame.length - 1); lag++) {
+      let s = 0;
+      for (let i = 0; i < frame.length - lag; i++) s += frame[i] * frame[i + lag];
+      const norm = s / (e0 + 1e-9);
+      if (norm > bestVal) { bestVal = norm; bestLag = lag; }
+    }
+    if (bestVal > 0.3 && bestLag > 0) f0 = CFG.outRate / bestLag;
+  }
+
+  return { mfcc, f0, energy, db };
+}
+
+function updateVad(db) {
+  if (!noiseInit) { noiseFloor = db; noiseInit = true; }
+  if (db < noiseFloor) noiseFloor = noiseFloor * 0.95 + db * 0.05;
+  else noiseFloor = noiseFloor * 0.999 + db * 0.001;
+  const threshold = noiseFloor + (sensitivity === 'far' ? 6 : 10);
+  return db > threshold;
+}
+
+function matchScore(feat, profile) {
+  if (!profile) return 0;
+  let dot = 0, nA = 0, nB = 0;
+  for (let i = 0; i < CFG.numMfcc; i++) {
+    const z = (feat.mfcc[i] - profile.mfccMean[i]) / (profile.mfccStd[i] + 1e-6);
+    dot += z * profile.mfccMeanNorm[i];
+    nA += z * z; nB += profile.mfccMeanNorm[i] * profile.mfccMeanNorm[i];
+  }
+  const cos = dot / (Math.sqrt(nA * nB) + 1e-9);
+  let s = (cos + 1) / 2;
+  if (feat.f0 > 0 && profile.f0Mean > 0) {
+    const d = Math.abs(feat.f0 - profile.f0Mean) / (profile.f0Mean + 1e-6);
+    s *= Math.max(0, 1 - d * 0.8);
+  }
+  return Math.max(0, Math.min(1, s));
+}
+
+function startRecording() {
+  recBlocks = preRollBlocks.slice();
+  recStart = Date.now();
+  recActive = true;
+}
+
+function finalizeRecording() {
+  if (!recActive) return;
+  recActive = false;
+  if (recBlocks.length === 0) return;
+
+  let total = 0;
+  for (const b of recBlocks) total += b.length;
+  const pcm = new Float32Array(total);
+  let o = 0;
+  for (const b of recBlocks) { pcm.set(b, o); o += b.length; }
+
+  let mean = 0;
+  for (let i = 0; i < pcm.length; i++) mean += pcm[i];
+  mean /= pcm.length;
+  let peak = 0;
+  for (let i = 0; i < pcm.length; i++) { pcm[i] -= mean; if (Math.abs(pcm[i]) > peak) peak = Math.abs(pcm[i]); }
+  const gain = peak > 0 ? Math.min(0.95 / peak, 8) : 1;
+  for (let i = 0; i < pcm.length; i++) pcm[i] = Math.tanh(pcm[i] * gain * 1.05);
+
+  const wav = encodeWav(pcm, CFG.outRate);
+  const dur = pcm.length / CFG.outRate;
+  const levelDb = 20 * Math.log10(peak + 1e-9);
+
+  self.postMessage({
+    type: 'recording',
+    wavBuffer: wav,
+    duration: dur,
+    levelDb,
+    caughtAt: recStart,
+  }, [wav]);
+
+  recBlocks = [];
+}
+
+function encodeWav(samples, sr) {
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const v = new DataView(buf);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + samples.length * 2, true); w(8, 'WAVE');
+  w(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true); v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, 'data'); v.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  }
+  return buf;
+}
+
+function checkLearnDone() {
+  const targetSec = CFG.learnTargetSec;
+  const pct = Math.min(100, Math.round((learnSpeechSec / targetSec) * 100));
+  self.postMessage({ type: 'learnProgress', percent: pct, sec: learnSpeechSec });
+  if (learnSpeechSec >= targetSec) {
+    const profile = finalizeProfile();
+    self.postMessage({ type: 'learnComplete', profile });
+    mode = 'idle';
+    learnFrames = [];
+    learnSpeechSec = 0;
+  }
+}
+
+function finalizeProfile() {
+  const n = learnFrames.length;
+  const mean = new Float32Array(CFG.numMfcc);
+  const std = new Float32Array(CFG.numMfcc);
+  let f0Sum = 0, f0Count = 0;
+
+  for (const f of learnFrames) {
+    for (let i = 0; i < CFG.numMfcc; i++) mean[i] += f.mfcc[i];
+    if (f.f0 > 0) { f0Sum += f.f0; f0Count++; }
+  }
+  for (let i = 0; i < CFG.numMfcc; i++) mean[i] /= n;
+
+  for (const f of learnFrames) {
+    for (let i = 0; i < CFG.numMfcc; i++) {
+      const d = f.mfcc[i] - mean[i];
+      std[i] += d * d;
+    }
+  }
+  for (let i = 0; i < CFG.numMfcc; i++) std[i] = Math.sqrt(std[i] / n) + 1e-4;
+
+  let norm = 0;
+  for (let i = 0; i < CFG.numMfcc; i++) norm += mean[i] * mean[i];
+  norm = Math.sqrt(norm) + 1e-9;
+  const meanNorm = new Float32Array(CFG.numMfcc);
+  for (let i = 0; i < CFG.numMfcc; i++) meanNorm[i] = mean[i] / norm;
+
+  return {
+    mfccMean: Array.from(mean),
+    mfccStd: Array.from(std),
+    mfccMeanNorm: Array.from(meanNorm),
+    f0Mean: f0Count ? f0Sum / f0Count : 0,
+    samples: n,
+    createdAt: Date.now(),
+  };
+}
+
+function processFrame(frame) {
+  const feat = computeFeatures(frame);
+  const speech = updateVad(feat.db);
+
+  self.postMessage({ type: 'level', db: feat.db });
+
+  if (mode === 'learn-auto' || (mode === 'learn-manual' && manualActive)) {
+    if (speech) {
+      learnFrames.push(feat);
+      learnSpeechSec += CFG.hopLen / CFG.outRate;
+      checkLearnDone();
+    }
+    return;
+  }
+
+  if (mode === 'capture' && activeProfile) {
+    const score = matchScore(feat, activeProfile);
+    smoothScore = CFG.smoothAlpha * score + (1 - CFG.smoothAlpha) * smoothScore;
+
+    if (!caught && smoothScore >= CFG.enterTh) {
+      caught = true; hangover = 0;
+      startRecording();
+    } else if (caught && smoothScore < CFG.exitTh) {
+      hangover++;
+      if (hangover >= CFG.hangoverFrames) {
+        caught = false;
+        finalizeRecording();
+      }
+    } else if (caught) {
+      hangover = 0;
+    }
+
+    preRollBlocks.push(frame.slice());
+    while (preRollBlocks.length > CFG.preRollFrames) {
+      preRollBlocks.shift();
+    }
+
+    if (recActive) recBlocks.push(frame.slice());
+
+    self.postMessage({
+      type: 'decision',
+      caught,
+      score: smoothScore,
+      db: feat.db,
+    });
+  }
+}
+
+self.onmessage = (e) => {
+  const m = e.data;
+  switch (m.type) {
+    case 'init':
+      inRate = m.sampleRate;
+      ratio = inRate / CFG.outRate;
+      resamplePos = 0; resampleLast = 0;
+      qBuf = new Float32Array(0); qLen = 0;
+      self.postMessage({ type: 'ready' });
+      break;
+
+    case 'setMode':
+      mode = m.mode;
+      sensitivity = m.sensitivity || 'normal';
+      if (m.profile) activeProfile = m.profile;
+      if (mode === 'capture') {
+        learnFrames = []; learnSpeechSec = 0;
+        caught = false; smoothScore = 0; hangover = 0;
+        preRollBlocks.length = 0; recActive = false;
+      }
+      if (mode === 'idle') {
+        preRollBlocks.length = 0; recActive = false; caught = false;
+      }
+      break;
+
+    case 'setManualActive':
+      manualActive = !!m.active;
+      break;
+
+    case 'reset':
+      learnFrames = []; learnSpeechSec = 0;
+      preRollBlocks.length = 0; recActive = false;
+      caught = false; smoothScore = 0; hangover = 0;
+      break;
+
+    case 'processChunk': {
+      const input = new Float32Array(m.samples);
+      const res = resampleChunk(input);
+      pushSamples(res);
+      for (;;) {
+        const frame = pullFrame();
+        if (!frame) break;
+        processFrame(frame);
+      }
+      break;
+    }
+  }
+};
+`;
+
+// ---------- IndexedDB ----------
 const DB_NAME = 'ses-izi';
 const DB_VERSION = 1;
 const STORE_PROFILES = 'profiles';
 const STORE_RECORDINGS = 'recordings';
 const STORE_TRANSCRIPTS = 'transcripts';
 
-// ---------- IndexedDB ----------
 let dbPromise = null;
 function openDB() {
   if (dbPromise) return dbPromise;
@@ -78,6 +523,7 @@ const state = {
   transcripts: [],
   activeTab: 'tanit',
   captureTargetId: null,
+  filterPersonId: null,
   sensitivity: 'normal',
   language: localStorage.getItem('sesizi.lang') || 'turkish',
   engine: localStorage.getItem('sesizi.engine') || 'whisper-base',
@@ -116,13 +562,15 @@ function switchTab(tab) {
   if (tab === 'yakala') refreshCaptureTargets();
 }
 
-// ---------- Mikrofon + AudioWorklet + Worker ----------
+// ---------- Mikrofon + Worklet + Worker ----------
 let audioCtx = null;
 let mediaStream = null;
 let workletNode = null;
 let sourceNode = null;
 let worker = null;
 let wakeLock = null;
+let workletBlobURL = null;
+let workerBlobURL = null;
 
 async function acquireWakeLock() {
   try {
@@ -130,10 +578,25 @@ async function acquireWakeLock() {
       wakeLock = await navigator.wakeLock.request('screen');
       wakeLock.addEventListener('release', () => { wakeLock = null; });
     }
-  } catch (e) { /* sessizce geç */ }
+  } catch (e) {}
 }
 async function releaseWakeLock() {
   try { if (wakeLock) { await wakeLock.release(); wakeLock = null; } } catch {}
+}
+
+function getWorkletURL() {
+  if (!workletBlobURL) {
+    const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
+    workletBlobURL = URL.createObjectURL(blob);
+  }
+  return workletBlobURL;
+}
+function getWorkerURL() {
+  if (!workerBlobURL) {
+    const blob = new Blob([DSP_WORKER_CODE], { type: 'application/javascript' });
+    workerBlobURL = URL.createObjectURL(blob);
+  }
+  return workerBlobURL;
 }
 
 async function startMic() {
@@ -144,7 +607,6 @@ async function startMic() {
     throw new Error('Tarayıcınız mikrofon erişimini desteklemiyor.');
   }
 
-  // Ham ayarlar — tarayıcı ses filtreleri KAPALI
   const constraints = {
     audio: {
       echoCancellation: false,
@@ -166,28 +628,25 @@ async function startMic() {
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   await audioCtx.resume();
 
-  // Worklet'i yükle
-  await audioCtx.audioWorklet.addModule('./worklets/capture-processor.js');
+  // Gömülü AudioWorklet'i yükle
+  await audioCtx.audioWorklet.addModule(getWorkletURL());
 
-  // Worker'ı oluştur (henüz yoksa)
+  // Gömülü Worker'ı oluştur
   if (!worker) {
-    worker = new Worker('./workers/dsp-worker.js', { type: 'module' });
+    worker = new Worker(getWorkerURL());
     worker.onmessage = onWorkerMessage;
-    worker.postMessage({ type: 'init', sampleRate: audioCtx.sampleRate });
-  } else {
-    worker.postMessage({ type: 'init', sampleRate: audioCtx.sampleRate });
   }
+  worker.postMessage({ type: 'init', sampleRate: audioCtx.sampleRate });
 
   sourceNode = audioCtx.createMediaStreamSource(mediaStream);
   workletNode = new AudioWorkletNode(audioCtx, 'capture-processor');
   workletNode.port.onmessage = (e) => {
-    // Örnekleri worker'a aktar
     const samples = e.data;
     worker.postMessage({ type: 'processChunk', samples: samples.buffer }, [samples.buffer]);
   };
 
   sourceNode.connect(workletNode);
-  // workletNode'u destination'a BAĞLAMAYIN → sıfır hoparlör çıkışı
+  // workletNode destination'a bağlanmaz → sıfır hoparlör çıkışı
 
   $('#recIndicator').classList.remove('hidden');
   await acquireWakeLock();
@@ -204,8 +663,7 @@ async function stopMic() {
   await releaseWakeLock();
 }
 
-// Worker mesajları
-let learnMode = null;   // 'auto' | 'manual'
+let learnMode = null;
 let captureMode = false;
 let sessionStart = 0;
 let sessionTimerHandle = null;
@@ -217,19 +675,15 @@ function onWorkerMessage(e) {
     case 'level':
       updateLevelUI(m.db);
       break;
-
     case 'learnProgress':
       updateLearnProgress(m.percent, m.sec);
       break;
-
     case 'learnComplete':
       onLearnComplete(m.profile);
       break;
-
     case 'decision':
       updateCaptureUI(m);
       break;
-
     case 'recording':
       onRecording(m);
       break;
@@ -250,7 +704,6 @@ function updateLearnProgress(percent, sec) {
 }
 
 async function onLearnComplete(profile) {
-  // Profil adı: sıradaki numara
   const nextIdx = state.profiles.length + 1;
   const name = `${nextIdx}. kişi`;
   profile.name = name;
@@ -259,14 +712,11 @@ async function onLearnComplete(profile) {
   state.profiles.push(profile);
   renderProfileList();
 
-  // Öğrenme modundan çık
   await stopLearning();
   await stopMic();
 
-  // 2. Yakala sekmesine geç
   switchTab('yakala');
   refreshCaptureTargets();
-  // Otomatik hedef seç
   $('#captureTarget').value = String(id);
   state.captureTargetId = id;
 }
@@ -362,8 +812,8 @@ function beginRename(p, row) {
   };
   input.onblur = () => finish(true);
   input.onkeydown = (e) => {
-    if (e.key === 'Enter') { input.blur(); }
-    if (e.key === 'Escape') { finish(false); }
+    if (e.key === 'Enter') input.blur();
+    if (e.key === 'Escape') finish(false);
   };
 }
 
@@ -402,7 +852,7 @@ function refreshCaptureTargets() {
 }
 
 function updateLevelUI(db) {
-  const pct = Math.max(0, Math.min(100, (db + 80) * 1.25)); // -80..0 dB → 0..100
+  const pct = Math.max(0, Math.min(100, (db + 80) * 1.25));
   const bar = $('#meterLevel');
   if (bar) bar.style.width = pct + '%';
   const txt = $('#levelDb');
@@ -461,13 +911,11 @@ async function stopCapture() {
   await stopMic();
   $('#capturePanel').classList.add('hidden');
   $('#btnCaptureStart').disabled = false;
-  // 3. Dinle sekmesine geç
   switchTab('dinle');
   refreshRecordingsUI();
 }
 
 async function onRecording(m) {
-  // WAV'ı kaydet
   const profile = state.profiles.find((p) => String(p.id) === String(state.captureTargetId));
   const rec = {
     personId: profile ? profile.id : null,
@@ -475,7 +923,7 @@ async function onRecording(m) {
     createdAt: m.caughtAt,
     duration: m.duration,
     levelDb: m.levelDb,
-    wav: m.wavBuffer, // ArrayBuffer
+    wav: m.wavBuffer,
   };
   const id = await dbAdd(STORE_RECORDINGS, rec);
   rec.id = id;
@@ -486,7 +934,6 @@ async function onRecording(m) {
 
 // ---------- 3. DİNLE ----------
 function refreshRecordingsUI() {
-  // Kişi filtresi çipleri
   const chips = $('#filterChips');
   chips.innerHTML = '';
   const allChip = document.createElement('div');
@@ -502,7 +949,6 @@ function refreshRecordingsUI() {
     chips.appendChild(c);
   }
 
-  // Kayıt kartları
   const list = $('#recordList');
   list.innerHTML = '';
   let recs = state.recordings.slice().sort((a, b) => b.createdAt - a.createdAt);
@@ -536,7 +982,6 @@ function refreshRecordingsUI() {
       </div>
       ${tr ? `<div class="rec-transcript"><span class="meta">${escapeHtml(tr.language)} · ${fmtDate(tr.createdAt)}</span>${escapeHtml(tr.text)}</div>` : ''}
     `;
-    // URL'yi kart kapanınca serbest bırak
     card.dataset.url = url;
 
     card.querySelector('[data-act=download]').onclick = () => {
@@ -596,12 +1041,10 @@ async function getWhisperPipeline(modelId) {
   return whisperPipeline;
 }
 
-// WAV → Float32Array (16 kHz mono)
 async function wavToFloat32(arrayBuffer, targetRate = 16000) {
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
   const audioBuf = await ctx.decodeAudioData(arrayBuffer.slice(0));
   await ctx.close();
-  // Mono'ya indir
   const chCount = audioBuf.numberOfChannels;
   const len = audioBuf.length;
   const mono = new Float32Array(len);
@@ -609,12 +1052,10 @@ async function wavToFloat32(arrayBuffer, targetRate = 16000) {
     const ch = audioBuf.getChannelData(c);
     for (let i = 0; i < len; i++) mono[i] += ch[i] / chCount;
   }
-  // DC temizle
   let mean = 0;
   for (let i = 0; i < mono.length; i++) mean += mono[i];
   mean /= mono.length;
   for (let i = 0; i < mono.length; i++) mono[i] -= mean;
-  // Yeniden örnekle
   if (audioBuf.sampleRate === targetRate) return mono;
   return resampleLinear(mono, audioBuf.sampleRate, targetRate);
 }
@@ -642,7 +1083,7 @@ async function transcribeRecording(r, card) {
     if (state.engine === 'cloud') {
       text = await transcribeCloud(r.wav, state.language);
     } else {
-      const modelId = state.engine; // whisper-base | whisper-tiny
+      const modelId = state.engine;
       const pipe = await getWhisperPipeline(modelId);
       showStatus('Yazıya dökülüyor…');
       const langMap = { turkish: 'turkish', english: 'english', german: 'german', french: 'french', spanish: 'spanish' };
@@ -657,7 +1098,6 @@ async function transcribeRecording(r, card) {
       text = (result.text || '').trim();
     }
 
-    // Transkripti kaydet
     const existing = state.transcripts.find((t) => t.recordingId === r.id);
     if (existing) {
       existing.text = text;
@@ -716,13 +1156,12 @@ async function transcribeAll() {
   showStatus('Tüm kayıtlar işlendi.', 'ok');
 }
 
-// ---------- Dosya yükleme (test için) ----------
+// ---------- Dosya yükleme ----------
 async function handleUpload(file) {
   try {
     showStatus('Ses dosyası işleniyor…');
     const ab = await file.arrayBuffer();
     const samples = await wavToFloat32(ab, 16000);
-    // WAV'a çevir (16 kHz mono)
     const wav = encodeWavMono(samples, 16000);
     const rec = {
       personId: null,
@@ -766,12 +1205,10 @@ function encodeWavMono(samples, sr) {
 
 // ---------- Olay bağlamaları ----------
 function bindEvents() {
-  // Sekmeler
   $$('.tabbar button').forEach((b) => {
     b.onclick = () => switchTab(b.dataset.tab);
   });
 
-  // 1. Tanıt
   $('#btnAutoLearn').onclick = startAutoLearn;
   $('#btnManualLearn').onclick = startManualLearn;
   $('#learnReset').onclick = resetLearning;
@@ -789,7 +1226,6 @@ function bindEvents() {
   hold.addEventListener('pointercancel', () => setManual(false));
   hold.addEventListener('pointerleave', () => setManual(false));
 
-  // 2. Yakala
   $('#captureTarget').onchange = (e) => { state.captureTargetId = e.target.value; };
   $('#sensitivitySeg').onclick = (e) => {
     const btn = e.target.closest('button');
@@ -800,7 +1236,6 @@ function bindEvents() {
   $('#btnCaptureStart').onclick = startCapture;
   $('#btnCaptureStop').onclick = stopCapture;
 
-  // 3. Dinle
   $('#langSelect').value = state.language;
   $('#langSelect').onchange = (e) => {
     state.language = e.target.value;
@@ -839,12 +1274,10 @@ function bindEvents() {
 
 // ---------- Başlatma ----------
 async function init() {
-  // Service Worker
   if ('serviceWorker' in navigator) {
     try { await navigator.serviceWorker.register('./sw.js'); } catch (e) { console.warn('SW kaydı:', e); }
   }
 
-  // Rıza kontrolü
   const consented = localStorage.getItem('sesizi.consent') === '1';
   if (!consented) {
     $('#consent').classList.remove('hidden');
@@ -872,8 +1305,5 @@ async function loadData() {
   refreshRecordingsUI();
   switchTab('tanit');
 }
-
-// PWA kurulum ipucu
-window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); window.__installPrompt = e; });
 
 init();

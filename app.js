@@ -43,14 +43,14 @@ const CFG = {
   speechBandLo: 300,
   speechBandHi: 3400,
   speechStreakReqAuto: 6,
-  speechStreakReqManual: 5,
+  speechStreakReqManual: 8,
   speechHangover: 30,
-  speechHangoverManual: 4,
-  periodicityMin: 0.42,
-  f0Min: 60,
-  f0Max: 400,
-  manualDelayMs: 120,
-  speechBandRatioMin: 0.40
+  speechHangoverManual: 2,
+  periodicityMin: 0.55,
+  f0Min: 75,
+  f0Max: 350,
+  manualDelayMs: 180,
+  speechBandRatioMin: 0.48
 };
 
 let inRate = 48000;
@@ -286,13 +286,13 @@ function computeFeatures(frame) {
 
 function updateVad(db, speechBandRatio, f0, periodicity) {
   const isManual = (mode === 'learn-manual' && manualActive);
-  const margin = isManual ? 11 : (sensitivity === 'far' ? 6 : 8);
-  const absMin = isManual ? -38 : (sensitivity === 'far' ? -50 : -42);
+  const margin = isManual ? 14 : (sensitivity === 'far' ? 6 : 8);
+  const absMin = isManual ? -28 : (sensitivity === 'far' ? -50 : -42);
 
   const energyOk = db > noiseFloor + margin && db > absMin;
 
-  const bandMin = isManual ? CFG.speechBandRatioMin : CFG.speechBandRatioMin + 0.05;
-  const periodMin = isManual ? CFG.periodicityMin : CFG.periodicityMin + 0.05;
+  const bandMin = isManual ? CFG.speechBandRatioMin : 0.40;
+  const periodMin = isManual ? CFG.periodicityMin : 0.42;
 
   const bandOk = speechBandRatio > bandMin;
   const periodicOk = periodicity >= periodMin && f0 >= CFG.f0Min && f0 <= CFG.f0Max;
@@ -304,9 +304,9 @@ function updateVad(db, speechBandRatio, f0, periodicity) {
       noiseFloor = db;
       noiseInit = true;
     } else if (db < noiseFloor) {
-      noiseFloor = noiseFloor * 0.95 + db * 0.05;
+      noiseFloor = noiseFloor * 0.90 + db * 0.10;
     } else {
-      noiseFloor = noiseFloor * 0.999 + db * 0.001;
+      noiseFloor = noiseFloor * 0.995 + db * 0.005;
     }
   }
   return isSpeech;

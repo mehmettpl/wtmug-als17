@@ -1,4 +1,4 @@
-const CACHE = 'ses-izi-v8';
+const CACHE = 'ses-izi-v9';
 const APP_SHELL = [
   './',
   './index.html',
